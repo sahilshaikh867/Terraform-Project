@@ -1,1180 +1,486 @@
-# **Complete AWS Terraform VPC Project — Start-to-Finish Review**
+# Terraform AWS VPC Infrastructure (Amazon Linux 2023)
 
-We'll review this project from the beginning, including the AWS setup, Terraform installation, IAM permissions, project files, networking, EC2 deployment, testing, GitHub publishing, and cleanup.
+A Terraform project that provisions a custom AWS VPC with public and private subnets, an Internet Gateway, a NAT Gateway, route tables, security groups, and two Amazon Linux 2023 EC2 instances.
 
-One important thing first: **we are not going to blindly delete everything and start again.** Your Terraform apply has already created several AWS resources successfully. Starting over without checking the Terraform state could create duplicate resources, cause conflicts, or leave billable resources running.
+## Architecture
 
-We'll use your existing project and bring it to a correct, working state.
+```text
+                         INTERNET
+                            |
+                     Internet Gateway
+                            |
+                 +----------+----------+
+                 |                     |
+           PUBLIC SUBNET          Public Route Table
+           192.168.1.0/24         0.0.0.0/0 -> IGW
+                 |
+          +----------------+
+          | Public EC2     |
+          | Amazon Linux 2023
+          | Apache / Bastion
+          +----------------+
+                 |
+             NAT Gateway
+                 |
+             Elastic IP
+                 |
+          Private Route Table
+          0.0.0.0/0 -> NAT
+                 |
+           PRIVATE SUBNET
+           192.168.2.0/24
+                 |
+          +----------------+
+          | Private EC2    |
+          | Amazon Linux 2023
+          | Nginx           |
+          +----------------+
+```
 
-## **1. Your current environment and project status**
+## Resources created
 
-These are the confirmed details from your previous work:
-
-| Item                  | Current configuration     |
-| --------------------- | ------------------------- |
-| AWS region            | `us-east-1` — N. Virginia |
-| Operating system      | Amazon Linux 2023         |
-| Terraform version     | `1.17.3`                  |
-| Project directory     | `~/vpc-terraform`         |
-| IAM role              | `Terraform-EC2-Role`      |
-| VPC CIDR              | `192.168.0.0/16`          |
-| Public subnet         | `192.168.1.0/24`          |
-| Private subnet        | `192.168.2.0/24`          |
-| Availability Zone     | `us-east-1a`              |
-| EC2 instance type     | `t3.micro`                |
-| Existing AWS key pair | `Web-Key`                 |
-
-### **Resources already created**
-
-Your previous Terraform apply successfully created:
-
-- VPC
-- Public and private subnets
+- Custom VPC: `192.168.0.0/16`
+- Public subnet: `192.168.1.0/24`
+- Private subnet: `192.168.2.0/24`
 - Internet Gateway
-- Elastic IP
-- NAT Gateway
-- Public and private route tables
-- Routes and route-table associations
-- Public and private security groups
+- Public and private route tables and subnet associations
+- Elastic IP and NAT Gateway
+- Separate security groups for public and private EC2 instances
+- Public EC2 running Apache
+- Private EC2 running Nginx, without a public IP
 
-The two EC2 instances failed because Terraform used `Web-key`, while AWS has the key pair named `Web-Key`.
+## Security design
 
+- TCP/80 is open to the internet for the demo web page.
+- TCP/22 on the public EC2 is restricted to `admin_cidr` (your public IP with `/32`).
+- TCP/22 on the private EC2 is allowed only from the public EC2 security group.
+- The private EC2 has no public IPv4 address.
+- The NAT Gateway allows private-subnet instances to initiate outbound internet connections. It does not allow unsolicited inbound internet connections.
 
+> This is a single-AZ learning/demo architecture. A production design should consider multiple Availability Zones, a highly available NAT strategy, private access paths such as Systems Manager, tighter egress rules, monitoring, backups, and a remote Terraform state backend with locking.
 
-Root cause identified
+## Folder structure
 
-**The key pair name has a capitalization mismatch.**
-
-
-
-Your `chmod` command also failed because `Web-key.pem` does not exist in the current directory. That is a separate private-key-file issue; it does not mean the AWS key pair itself is missing.
-
-## **2. First verify the machine and AWS connection**
-
-Connect to your Amazon Linux 2023 Terraform runner.
-
-Your prompt should look similar to:
-
-```
-[ec2-user@ip-172-31-20-212 ~]$
-```
-
-Check the operating system:
-
-```
-cat /etc/os-release
+```text
+vpc-terraform/
+├── main.tf
+├── variables.tf
+├── outputs.tf
+├── providers.tf
+├── versions.tf
+├── envs/
+│   └── dev.tfvars
+├── .gitignore
+└── README.md
 ```
 
-Check your username:
+## Prerequisites
 
-```
-whoami
-```
+1. An AWS account with permission to create VPC, subnet, route table, Internet Gateway, Elastic IP, NAT Gateway, security groups, EC2 instances, and read the Amazon Linux public SSM parameter.
+2. AWS CLI configured with credentials for the intended account.
+3. Terraform 1.6 or newer.
+4. An existing EC2 key pair in the selected region.
+5. The matching private key file on the computer from which you will SSH.
+6. Your current public IPv4 address for the SSH allowlist.
 
-Expected:
+Do not commit AWS access keys, SSH private keys, Terraform state, or real secrets to Git.
 
-```
-ec2-user
-```
+## Step 1 - Install tools on Amazon Linux 2023
 
-Check the working directory:
+Run these commands on the Amazon Linux 2023 machine where you intend to run Terraform:
 
-```
-pwd
-```
-
-Move to the project:
-
-```
-cd ~/vpc-terraform
+```bash
+sudo dnf update -y
+sudo dnf install -y curl unzip git
 ```
 
-Verify:
+Check whether AWS CLI is already installed:
 
-```
-pwd
-```
-
-Expected:
-
-```
-/home/ec2-user/vpc-terraform
-```
-
-Check Terraform:
-
-```
-terraform version
-```
-
-Check AWS CLI:
-
-```
+```bash
 aws --version
 ```
 
-Check the active AWS identity:
+If the command is not found, install AWS CLI v2:
 
+```bash
+curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip"
+unzip awscliv2.zip
+sudo ./aws/install
+aws --version
+rm -rf aws awscliv2.zip
 ```
+
+Install Terraform using HashiCorp's RPM repository:
+
+```bash
+sudo dnf install -y yum-utils
+sudo yum-config-manager --add-repo https://rpm.releases.hashicorp.com/AmazonLinux/hashicorp.repo
+sudo dnf install -y terraform
+terraform version
+```
+
+The Terraform version must satisfy the constraint in `versions.tf` (1.6.0 or newer).
+
+## Step 2 - Configure AWS credentials
+
+For an IAM user/profile with access keys:
+
+```bash
+aws configure
+```
+
+Enter the access key, secret key, default region `ap-south-1`, and output format `json` when prompted.
+
+For an EC2 machine with an attached IAM role, do not run `aws configure` with long-lived keys. Verify the role instead:
+
+```bash
 aws sts get-caller-identity
 ```
 
-The identity should show the assumed role `Terraform-EC2-Role`.
+Confirm that the returned AWS account and identity are the intended ones. Use least-privilege IAM permissions; do not use root credentials.
 
-Check the configured AWS region:
+## Step 3 - Create or verify an EC2 key pair
 
-```
-aws configure get region
-```
+In the AWS Console:
 
-Even if this command returns no region, your Terraform provider can still explicitly set `us-east-1`. We will verify that in your project configuration.
+1. Open **EC2**.
+2. Select **Key pairs** under **Network & Security**.
+3. Confirm that a key pair exists in **Asia Pacific (Mumbai) / ap-south-1**.
+4. If not, choose **Create key pair**.
+5. Use a name such as `vpc-demo-key`, select PEM format, and download the private key.
+6. Store the private key securely. AWS does not let you download the same private key again.
 
-**Why these checks matter:** Terraform must run with the correct AWS identity and region. A working AWS CLI command alone does not prove that Terraform is targeting the intended region, so we verify both.
+Verify that the key pair exists:
 
-## **3. Inspect the existing project before changing anything**
-
-Run:
-
-```
-ls -la
-```
-
-Then:
-
-```
-find . -maxdepth 3 -type f -not -path './.terraform/*' -print
+```bash
+aws ec2 describe-key-pairs --region ap-south-1 --query 'KeyPairs[].KeyName' --output table
 ```
 
-Your project should contain files similar to:
+The value of `key_name` in `envs/dev.tfvars` must exactly match one of these names. It is the AWS key-pair name, not automatically the filename of your local private key.
 
-```
-vpc-terraform/
-├── .gitignore
-├── .terraform.lock.hcl
-├── README.md
-├── versions.tf
-├── providers.tf
-├── variables.tf
-├── main.tf
-├── outputs.tf
-└── envs/
-    └── dev.tfvars
+If your private key is on the Amazon Linux machine, set safe permissions:
+
+```bash
+chmod 400 ~/vpc-demo-key.pem
 ```
 
-Your earlier project had a file named `.gitignor` rather than `.gitignore`. We will correct that later.
+If the private key is on your Windows computer but Terraform runs on a separate Amazon Linux machine, keep the key on the computer from which you will run SSH, or securely transfer it. Never commit it to Git.
 
-### **3.1 Check whether Terraform state exists**
+## Step 4 - Find your public IPv4 address
 
-Run:
+From the machine that will SSH to the public EC2:
 
-```
-ls -lh terraform.tfstate*
-```
-
-Then:
-
-```
-terraform state list
-```
-
-This second command is especially important. It lists the resources Terraform already manages.
-
-You should see addresses corresponding to your VPC, subnets, gateways, route tables, security groups, and possibly the two EC2 instances if Terraform recorded their failed creation attempts.
-
-If you get:
-
-```
-No state file was found!
-```
-
-**Stop here. Do not run&#x20;**`terraform apply`**&#x20;or create a new configuration yet.** We need to locate the original state before proceeding.
-
-### **3.2 Back up your Terraform state**
-
-If `terraform.tfstate` exists, create a backup:
-
-```
-cp terraform.tfstate terraform.tfstate.backup
-```
-
-Verify:
-
-```
-ls -lh terraform.tfstate*
-```
-
-Terraform state is important. It maps your configuration to actual AWS resources. Do not delete it, upload it publicly, or manually edit it.
-
-### **3.3 Review the current Terraform configuration**
-
-Run these commands individually:
-
-```
-cat versions.tf
-```
-
-```
-cat providers.tf
-```
-
-```
-cat variables.tf
-```
-
-```
-cat envs/dev.tfvars
-```
-
-```
-cat outputs.tf
-```
-
-Review the main configuration:
-
-```
-less main.tf
-```
-
-Press `q` to exit `less`.
-
-**Do not replace&#x20;**`main.tf`**&#x20;yet.** We need to preserve the resource names already recorded in Terraform state. Changing a resource's Terraform address can cause Terraform to propose replacing infrastructure even when the AWS resource itself is healthy.
-
-## **4. Verify the AWS region and existing key pair**
-
-Your AWS key pair is named `Web-Key`, not `Web-key`.
-
-Check the region:
-
-```
-aws ec2 describe-availability-zones \
-  --region us-east-1 \
-  --query 'AvailabilityZones[*].ZoneName' \
-  --output table
-```
-
-Check the key pair:
-
-```
-aws ec2 describe-key-pairs \
-  --region us-east-1 \
-  --query 'KeyPairs[*].[KeyName,KeyPairId,KeyType]' \
-  --output table
-```
-
-Expected key name:
-
-```
-Web-Key
-```
-
-Check the key pair's details:
-
-```
-aws ec2 describe-key-pairs \
-  --region us-east-1 \
-  --key-names Web-Key
-```
-
-### **4.1 Understand the&#x20;**`.pem`**&#x20;file**
-
-There are two separate things:
-
-1. **AWS key pair:** The public key registered in AWS and referenced by the EC2 launch configuration.
-2. **Private key file:** The `.pem` file you need when connecting to an instance using SSH.
-
-AWS does not let you download the original private key again after key-pair creation.
-
-Check whether you already have a matching private key on your Windows computer or another secure location. Do not create another key pair just because the PEM file is absent from your Terraform directory.
-
-If you have the matching PEM file on Windows, you can use it when connecting from Windows. You do not need to copy it into the Terraform project.
-
-## **5. Correct the Terraform variables**
-
-Open the development variables file:
-
-```
-nano envs/dev.tfvars
-```
-
-Make sure it contains these values, adjusting `admin_cidr` to your current public IPv4 address:
-
-```
-aws_region        = "us-east-1"
-availability_zone = "us-east-1a"
-
-vpc_cidr       = "192.168.0.0/16"
-public_subnet  = "192.168.1.0/24"
-private_subnet = "192.168.2.0/24"
-
-instance_type = "t3.micro"
-
-key_name   = "Web-Key"
-admin_cidr = "YOUR_CURRENT_PUBLIC_IP/32"
-```
-
-To find your current public IPv4 address, run:
-
-```
+```bash
 curl -4 https://checkip.amazonaws.com
 ```
 
-For example, if the command returns:
+Suppose it returns `198.51.100.25`. The CIDR to enter is `198.51.100.25/32`.
 
+The IP above is an example only. Use the address returned by your command.
+
+## Step 5 - Create the project directory
+
+```bash
+mkdir -p ~/vpc-terraform/envs
+cd ~/vpc-terraform
 ```
-54.221.123.229
+
+Create the files shown in this repository using the provided Terraform code. If you cloned this repository, simply enter its directory.
+
+Edit the environment file:
+
+```bash
+vi envs/dev.tfvars
 ```
 
-then the Terraform value should be:
+Replace both placeholders:
 
+```hcl
+key_name   = "vpc-demo-key"
+admin_cidr = "YOUR_CURRENT_PUBLIC_IP/32"
 ```
-admin_cidr = "54.221.123.229/32"
-```
 
-Replace the example with the actual output from your command.
+Use your actual key pair name and current public IP. Save and exit in `vi` with `Esc`, then `:wq`, then Enter.
 
-**Why&#x20;**`/32`**?** It restricts SSH access to one IPv4 address rather than opening SSH to everyone.
+Review the values:
 
-Save the file using:
-
-- `Ctrl + O`
-- Press `Enter`
-- `Ctrl + X`
-
-Verify the values:
-
-```
+```bash
 cat envs/dev.tfvars
 ```
 
-Verify the key pair setting specifically:
+## Step 6 - Initialize Terraform
 
-```
-grep key_name envs/dev.tfvars
-```
-
-Expected:
-
-```
-key_name   = "Web-Key"
-```
-
-Verify the admin CIDR:
-
-```
-grep admin_cidr envs/dev.tfvars
-```
-
-If your public IP changes, update this value before attempting SSH access again.
-
-## **6. Format and validate the existing Terraform configuration**
-
-Run:
-
-```
-terraform fmt -recursive
-```
-
-This formats all Terraform files.
-
-Then initialize the project:
-
-```
+```bash
 terraform init
 ```
 
-Terraform downloads the required provider and prepares the working directory. Because you have already initialized this project, Terraform may report that it is already initialized.
+This downloads the AWS provider and initializes the working directory.
 
-Validate the configuration:
+Expected result includes:
 
+```text
+Terraform has been successfully initialized!
 ```
+
+## Step 7 - Format and validate
+
+```bash
+terraform fmt -recursive
 terraform validate
 ```
 
-Expected:
+Expected validation result:
 
-```
+```text
 Success! The configuration is valid.
 ```
 
-If validation fails, do not proceed to apply. Resolve the reported configuration error first.
+If validation fails, read the exact file and line number in the error before proceeding.
 
-Check the selected provider:
+## Step 8 - Review the execution plan
 
-```
-terraform providers
-```
-
-Check the lock file:
-
-```
-ls -lh .terraform.lock.hcl
+```bash
+terraform plan -var-file="envs/dev.tfvars"
 ```
 
-Keep `.terraform.lock.hcl` in your Git repository so the project can use a consistent provider selection.
+Review the plan carefully. It should show resources being created, including one VPC, two subnets, one Internet Gateway, one NAT Gateway, two route tables, security groups, an Elastic IP, and two EC2 instances.
 
-## **7. Verify the existing AWS resources**
+Do not apply if the plan contains unexpected deletions or modifications.
 
-Before applying anything, verify that AWS still has the resources created by your previous apply.
+## Step 9 - Deploy
 
-### **7.1 Verify the VPC**
-
-```
-aws ec2 describe-vpcs \
-  --region us-east-1 \
-  --vpc-ids vpc-00106932e1e3d6412 \
-  --query 'Vpcs[*].[VpcId,CidrBlock,State]' \
-  --output table
+```bash
+terraform apply -var-file="envs/dev.tfvars"
 ```
 
-Expected CIDR:
+Read the plan and type:
 
-```
-192.168.0.0/16
-```
-
-### **7.2 Verify the subnets**
-
-```
-aws ec2 describe-subnets \
-  --region us-east-1 \
-  --filters Name=vpc-id,Values=vpc-00106932e1e3d6412 \
-  --query 'Subnets[*].[SubnetId,CidrBlock,AvailabilityZone,State]' \
-  --output table
+```text
+yes
 ```
 
-You should find:
+Terraform creates the infrastructure. NAT Gateway provisioning can take several minutes.
 
-- `192.168.1.0/24` — public subnet
-- `192.168.2.0/24` — private subnet
+When the apply completes, Terraform prints the outputs. Save the public and private IP addresses.
 
-### **7.3 Verify the Internet Gateway**
+You can retrieve them again at any time:
 
-```
-aws ec2 describe-internet-gateways \
-  --region us-east-1 \
-  --filters Name=attachment.vpc-id,Values=vpc-00106932e1e3d6412 \
-  --query 'InternetGateways[*].[InternetGatewayId,Attachments[0].State]' \
-  --output table
-```
-
-### **7.4 Verify the NAT Gateway**
-
-```
-aws ec2 describe-nat-gateways \
-  --region us-east-1 \
-  --filter Name=vpc-id,Values=vpc-00106932e1e3d6412 \
-  --query 'NatGateways[*].[NatGatewayId,State,SubnetId]' \
-  --output table
-```
-
-The NAT Gateway should eventually show:
-
-```
-available
-```
-
-If it is still `pending`, wait and check again. Do not create another NAT Gateway.
-
-### **7.5 Verify the security groups**
-
-```
-aws ec2 describe-security-groups \
-  --region us-east-1 \
-  --filters Name=vpc-id,Values=vpc-00106932e1e3d6412 \
-  --query 'SecurityGroups[*].[GroupId,GroupName,Description]' \
-  --output table
-```
-
-### **7.6 Verify EC2 instances**
-
-```
-aws ec2 describe-instances \
-  --region us-east-1 \
-  --filters Name=vpc-id,Values=vpc-00106932e1e3d6412 \
-  --query 'Reservations[*].Instances[*].[InstanceId,State.Name,InstanceType,SubnetId,PublicIpAddress]' \
-  --output table
-```
-
-The EC2 instances may not exist yet because their creation failed. That is expected.
-
-## **8. Generate a fresh Terraform plan**
-
-This is the most important step before applying the correction.
-
-First, check Terraform state again:
-
-```
-terraform state list
-```
-
-If the resources from your existing project are listed, continue.
-
-If the state file is missing or the state list is empty even though AWS resources exist, **stop**. Do not apply. We must recover or import the existing resources before Terraform can safely manage them.
-
-### **8.1 Create a saved plan**
-
-Run:
-
-```
-terraform plan \
-  -var-file=envs/dev.tfvars \
-  -out=vpc.tfplan
-```
-
-This command:
-
-- Reads your Terraform configuration.
-- Loads the development variables.
-- Compares the configuration with Terraform state and AWS.
-- Saves the proposed changes to `vpc.tfplan`.
-
-### **8.2 Read the saved plan**
-
-```
-terraform show vpc.tfplan
-```
-
-Check the summary at the bottom.
-
-Because the networking resources already exist, the expected change is generally:
-
-```
-Plan: 2 to add, 0 to change, 0 to destroy.
-```
-
-Those two additions should be the frontend and backend EC2 instances.
-
-
-
-Expected result
-
-&#x20;Two EC2 instances to add, with no unexpected infrastructure replacement.
-
-
-
-**Do not approve the plan** if you see any of these:
-
-- VPC replacement or deletion.
-- Subnet replacement or deletion.
-- NAT Gateway deletion or recreation.
-- Route table or security group destruction.
-- Unexpected changes to existing resources.
-
-If you see a different result, share the complete plan output before proceeding. The exact expected plan can vary depending on the current state and any configuration differences.
-
-### **8.3 Apply the saved plan**
-
-Only after verifying that the plan is correct:
-
-```
-terraform apply vpc.tfplan
-```
-
-Notice that this time the plan file really exists. Earlier, `terraform apply vpc.tfplan` failed because you had not created that file first.
-
-If successful, Terraform should show:
-
-```
-Apply complete!
-```
-
-The output should include the VPC ID, subnet IDs, NAT Gateway ID, and EC2 addresses.
-
-## **9. Verify that both EC2 instances are running**
-
-Run:
-
-```
-aws ec2 describe-instances \
-  --region us-east-1 \
-  --filters \
-    Name=vpc-id,Values=vpc-00106932e1e3d6412 \
-    Name=instance-state-name,Values=pending,running \
-  --query 'Reservations[*].Instances[*].[InstanceId,State.Name,InstanceType,SubnetId,PrivateIpAddress,PublicIpAddress]' \
-  --output table
-```
-
-Expected architecture:
-
-| Instance | Subnet         | Public IP |
-| -------- | -------------- | --------- |
-| Frontend | Public subnet  | Yes       |
-| Backend  | Private subnet | No        |
-
-Verify Terraform outputs:
-
-```
+```bash
 terraform output
+terraform output -raw public_ec2_ip
+terraform output -raw private_ec2_ip
 ```
 
-Verify the public and private IPs from AWS:
+## Step 10 - Test the public web server
 
-```
-aws ec2 describe-instances \
-  --region us-east-1 \
-  --filters \
-    Name=vpc-id,Values=vpc-00106932e1e3d6412 \
-    Name=instance-state-name,Values=running \
-  --query 'Reservations[*].Instances[*].[Tags,PrivateIpAddress,PublicIpAddress]' \
-  --output table
+From your browser, open:
+
+```text
+http://PUBLIC_EC2_IP
 ```
 
-Do not assume the frontend and backend IP addresses until you inspect the actual output.
+Replace `PUBLIC_EC2_IP` with the output from Terraform.
 
-## **10. Test the public web server**
+Expected page heading:
 
-Your public EC2 instance uses Amazon Linux 2023. Its user-data configuration should install Apache (`httpd`), enable the service, and create a test web page.
-
-First, get the public IP from:
-
-```
-terraform output
+```text
+Hello from Public EC2 - Amazon Linux 2023
 ```
 
-Then, from your Windows computer or another machine that can access the internet, open:
+You can also test from your terminal:
 
+```bash
+curl -I http://$(terraform output -raw public_ec2_ip)
 ```
-http://YOUR_PUBLIC_EC2_IP
+
+If the page does not load immediately, user data may still be running. Wait a few minutes and retry. If it still fails, connect to the public instance and inspect:
+
+```bash
+sudo cloud-init status --long
+sudo systemctl status httpd
+sudo journalctl -u httpd --no-pager -n 50
+sudo cat /var/log/cloud-init-output.log
 ```
 
-You should see the test page created by your Terraform user-data script.
+## Step 11 - SSH into the public EC2
 
-You can also test from the Terraform runner:
+Run this from the computer that has the matching private key:
 
+```bash
+ssh -i ~/vpc-demo-key.pem ec2-user@PUBLIC_EC2_IP
 ```
-curl -I http://YOUR_PUBLIC_EC2_IP
+
+Replace the key path and public IP with your actual values.
+
+On Amazon Linux 2023, the default SSH username is:
+
+```text
+ec2-user
+```
+
+## Step 12 - SSH into the private EC2 through the public EC2
+
+The private instance has no public IP. Use SSH ProxyJump from your local machine:
+
+```bash
+ssh -i ~/vpc-demo-key.pem \
+  -J ec2-user@PUBLIC_EC2_IP \
+  ec2-user@PRIVATE_EC2_IP
+```
+
+Replace both IP addresses and the key path.
+
+If you are using Windows PowerShell, the command can be entered on one line:
+
+```powershell
+ssh -i "C:\path\to\vpc-demo-key.pem" -J ec2-user@PUBLIC_EC2_IP ec2-user@PRIVATE_EC2_IP
+```
+
+The same key pair is attached to both EC2 instances. The private instance security group permits SSH from the public instance security group only.
+
+## Step 13 - Test private EC2 outbound internet through NAT
+
+After logging into the private EC2:
+
+```bash
+curl -I https://amazon.com
+```
+
+You should receive an HTTP response if NAT routing and DNS are working.
+
+Check the private server's Nginx service:
+
+```bash
+sudo systemctl status nginx
+curl http://localhost
 ```
 
 Expected response:
 
-```
-HTTP/1.1 200 OK
-```
-
-If the web server does not respond, check:
-
-1. The EC2 instance is running.
-2. The public subnet has a default route to the Internet Gateway.
-3. The instance has a public IPv4 address.
-4. The security group permits inbound TCP port `80`.
-5. Apache completed installation and started successfully.
-
-To inspect the instance's system log from AWS:
-
-```
-aws ec2 get-console-output \
-  --region us-east-1 \
-  --instance-id YOUR_FRONTEND_INSTANCE_ID \
-  --latest \
-  --output text
+```text
+Hello from Private EC2 - Amazon Linux 2023
 ```
 
-This can help identify user-data or boot-time problems.
+Check the private instance's network addresses:
 
-## **11. Test SSH access to the public instance**
-
-You need the **private PEM file matching the AWS key pair&#x20;**`Web-Key`.
-
-On Windows PowerShell, navigate to the directory where that PEM file is stored. For example:
-
-```
-cd $HOME\Downloads
+```bash
+ip -brief address
 ```
 
-Check that the file exists:
+The instance should have a private address, not a public IPv4 address.
 
-```
-Get-ChildItem Web-Key.pem
-```
+## Step 14 - Verify the infrastructure in AWS
 
-If your file has a different name, use its actual filename.
+In the AWS Console, select the `ap-south-1` region and inspect:
 
-Connect to the public EC2 instance:
+- **VPC:** confirm the custom VPC and CIDR.
+- **Subnets:** confirm public and private subnet CIDRs.
+- **Internet Gateways:** confirm the IGW is attached to the VPC.
+- **NAT Gateways:** confirm the NAT Gateway is available.
+- **Route Tables:** public default route should target the IGW; private default route should target the NAT Gateway.
+- **EC2:** public instance should have a public IPv4 address; private instance should not.
+- **Security Groups:** confirm the SSH source restrictions.
 
-```
-ssh -i .\Web-Key.pem ec2-user@YOUR_PUBLIC_EC2_IP
-```
+You can also inspect the Terraform outputs:
 
-The username for Amazon Linux 2023 is:
-
-```
-ec2-user
-```
-
-If you receive a permissions warning about the private key, correct its Windows file permissions rather than uploading the PEM file to GitHub or sharing it in chat.
-
-**Important:** If you do not have the original private key matching `Web-Key`, you cannot recover it from AWS. Do not confuse this with the Terraform configuration issue. We will need to arrange a new key-pair access method before SSH testing.
-
-## **12. Test the private EC2 instance**
-
-Your private EC2 instance must not have a public IP address.
-
-The intended connection path is:
-
-```
-Your Windows computer
-        |
-        | SSH
-        v
-Public EC2 instance
-        |
-        | SSH through private security group rule
-        v
-Private EC2 instance
-```
-
-From Windows PowerShell, if you have the matching PEM file, use SSH jump-host mode:
-
-```
-ssh -i .\Web-Key -J ec2-user@YOUR_PUBLIC_EC2_IP ec2-user@YOUR_PRIVATE_EC2_IP
-```
-
-If the key file is named `Web-Key.pem`, use:
-
-```
-ssh -i .\Web-Key.pem -J ec2-user@YOUR_PUBLIC_EC2_IP ec2-user@YOUR_PRIVATE_EC2_IP
-```
-
-This command uses the public EC2 instance as a jump host to reach the private instance.
-
-Once connected, check:
-
-```
-hostname
-```
-
-Check its private IP:
-
-```
-hostname -I
-```
-
-Check internet connectivity through NAT:
-
-```
-curl -I https://aws.amazon.com
-```
-
-The private EC2 instance should have outbound internet access through the NAT Gateway, but it should not be directly accessible from the public internet.
-
-If the private instance cannot reach the internet, check the private route table's default route to the NAT Gateway and ensure the NAT Gateway is in the `available` state.
-
-## **13. Validate the complete network architecture**
-
-Your finished project should have this architecture:
-
-**Internet**
-
-External users and SSH administrator
-
-**Internet Gateway**
-
-Connects the public subnet to the internet
-
-**VPC — 192.168.0.0/16**
-
-**Public subnet**
-
-192.168.1.0/24
-
-Frontend EC2
-
-Apache / HTTP
-
-Public IPv4 address
-
-**Private subnet**
-
-192.168.2.0/24
-
-Backend EC2
-
-No public IP
-
-Private IPv4 address
-
-**NAT Gateway + Elastic IP**
-
-Allows private subnet outbound internet access
-
-### **Required routing**
-
-| Route table | Destination      | Target           |
-| ----------- | ---------------- | ---------------- |
-| Public      | `192.168.0.0/16` | Local            |
-| Public      | `0.0.0.0/0`      | Internet Gateway |
-| Private     | `192.168.0.0/16` | Local            |
-| Private     | `0.0.0.0/0`      | NAT Gateway      |
-
-### **Required security group rules**
-
-| Security group | Inbound rule | Source                               |
-| -------------- | ------------ | ------------------------------------ |
-| Web SG         | TCP 80       | `0.0.0.0/0`                          |
-| Web SG         | TCP 22       | Your admin IP `/32`                  |
-| Private SG     | TCP 22       | Web SG                               |
-| Both SGs       | Outbound     | As configured in your Terraform code |
-
-This is a learning architecture. For a production environment, you would also evaluate high availability, multiple Availability Zones, monitoring, restricted egress, and managed access such as Systems Manager Session Manager.
-
-## **14. Correct the Git ignore file**
-
-Your earlier project had `.gitignor`, which is misspelled.
-
-Create the correct file:
-
-```
-nano .gitignore
-```
-
-Add:
-
-```
-# Terraform working directory
-.terraform/
-
-# Terraform state files
-*.tfstate
-*.tfstate.*
-
-# Terraform crash logs
-crash.log
-crash.*.log
-
-# Terraform variable files containing environment-specific values
-*.tfvars
-*.tfvars.json
-
-# Terraform plans
-*.tfplan
-vpc.tfplan
-
-# Private SSH keys
-*.pem
-*.key
-
-# Local overrides
-override.tf
-override.tf.json
-*_override.tf
-*_override.tf.json
-
-# Editor and operating system files
-.vscode/
-.idea/
-.DS_Store
-Thumbs.db
-```
-
-Save and exit.
-
-Why these exclusions matter:
-
-- State files can contain sensitive infrastructure information.
-- Private keys must never be published.
-- Terraform plans may contain sensitive values.
-- `.terraform/` contains downloaded working files and should not be committed.
-
-Do **not** ignore `.terraform.lock.hcl`. Keep it in Git.
-
-Verify the filename:
-
-```
-ls -la .gitignore
-```
-
-You can remove the incorrectly named file after confirming it contains no unique information:
-
-```
-rm -f .gitignor
-```
-
-## **15. Prepare the README file**
-
-Open:
-
-```
-nano README.md
-```
-
-Use this project documentation as your starting point:
-
-# AWS VPC Infrastructure using Terraform
-
-## Project Overview
-
-This project provisions a custom AWS network infrastructure using Terraform.
-
-It demonstrates Infrastructure as Code (IaC), VPC networking, public and private subnets, Internet Gateway, NAT Gateway, route tables, security groups, and EC2 deployment.
-
-## Architecture
-
-- AWS Region: us-east-1 (N. Virginia)
-- VPC CIDR: 192.168.0.0/16
-- Public Subnet: 192.168.1.0/24
-- Private Subnet: 192.168.2.0/24
-- Availability Zone: us-east-1a
-- Public EC2: Amazon Linux 2023 with Apache
-- Private EC2: Amazon Linux 2023 without a public IP
-- Internet Gateway: Public subnet connectivity
-- NAT Gateway: Private subnet outbound connectivity
-
-## Technologies
-
-- AWS
-- Terraform
-- Amazon Linux 2023
-- AWS CLI
-- Git and GitHub
-
-## Infrastructure Components
-
-1. Custom VPC
-2. Public and private subnets
-3. Internet Gateway
-4. NAT Gateway and Elastic IP
-5. Public and private route tables
-6. Route table associations
-7. Security groups
-8. Public frontend EC2 instance
-9. Private backend EC2 instance
-
-## Deployment
-
-Initialize Terraform:
-
-```
-terraform init
-```
-
-Format configuration:
-
-```
-terraform fmt -recursive
-```
-
-Validate configuration:
-
-```
-terraform validate
-```
-
-Create a plan:
-
-```
-terraform plan -var-file=envs/dev.tfvars
-```
-
-Apply infrastructure:
-
-```
-terraform apply -var-file=envs/dev.tfvars
-```
-
-View outputs:
-
-```
+```bash
 terraform output
 ```
 
-## Security
+## Step 15 - Destroy the infrastructure
 
-- SSH access to the public instance is restricted to the administrator's IP address.
-- The private instance does not have a public IP.
-- The private instance accepts SSH only from the public instance's security group.
-- Private keys and Terraform state files must not be committed to GitHub.
+This project creates billable resources, especially the NAT Gateway. Destroy the infrastructure when the practical is complete:
 
-## Cleanup
-
-After testing, destroy the infrastructure to prevent unnecessary AWS charges:
-
-```
-terraform destroy -var-file=envs/dev.tfvars
+```bash
+terraform destroy -var-file="envs/dev.tfvars"
 ```
 
-## Disclaimer
+Review the destruction plan and type:
 
-This project is intended for educational and portfolio demonstration purposes. Production deployments require additional security, availability, monitoring, and operational controls.
-
-The README describes the project. Update it if you later change the architecture or resource configuration.
-
-## **16. Check the project before publishing to GitHub**
-
-First, verify the files:
-
-```
-ls -la
-```
-
-Check Git status:
-
-```
-git status
-```
-
-If Git is not initialized:
-
-```
-git init
-```
-
-Set your Git identity if Git asks for it:
-
-```
-git config --global user.name "Your Name"
-```
-
-```
-git config --global user.email "YOUR_GITHUB_EMAIL"
-```
-
-Stage the files:
-
-```
-git add .
-```
-
-Check what will be committed:
-
-```
-git status
-```
-
-Make sure the following are **not** staged:
-
-- `terraform.tfstate`
-- `terraform.tfstate.backup`
-- `.terraform/`
-- `.tfvars` files
-- `.pem` files
-- Terraform plan files
-
-Commit:
-
-```
-git commit -m "Build AWS VPC infrastructure using Terraform"
-```
-
-Create an empty repository on GitHub. Then connect it using your actual repository URL:
-
-```
-git branch -M main
-```
-
-```
-git remote add origin https://github.com/YOUR_USERNAME/aws-vpc-terraform.git
-```
-
-```
-git push -u origin main
-```
-
-If `origin` already exists, inspect it first:
-
-```
-git remote -v
-```
-
-Do not add another remote blindly.
-
-## **17. Destroy the infrastructure when testing is complete**
-
-Important — AWS charges
-
-NAT Gateway and its associated Elastic IP can incur charges while provisioned. Do not leave them running unnecessarily.
-
-When you have completed the project and saved the documentation, run:
-
-```
-terraform plan -destroy -var-file=envs/dev.tfvars
-```
-
-Review the proposed destruction.
-
-If the plan is correct, execute:
-
-```
-terraform destroy -var-file=envs/dev.tfvars
-```
-
-Type:
-
-```
+```text
 yes
 ```
 
-Terraform should remove the managed resources, including the EC2 instances, NAT Gateway, Elastic IP, subnets, route tables, security groups, Internet Gateway, and VPC.
+Verify that Terraform reports successful destruction.
 
-Verify that no running instances remain in the project VPC:
+You can confirm that the resources are gone in the AWS Console. Do not manually delete resources while Terraform is still managing them unless you understand how to reconcile the state.
 
-```
-aws ec2 describe-instances \
-  --region us-east-1 \
-  --filters Name=vpc-id,Values=vpc-00106932e1e3d6412 \
-  --query 'Reservations[*].Instances[*].[InstanceId,State.Name]' \
-  --output table
-```
+## Troubleshooting
 
-Verify NAT Gateway status:
+### InvalidKeyPair.NotFound
 
-```
-aws ec2 describe-nat-gateways \
-  --region us-east-1 \
-  --filter Name=vpc-id,Values=vpc-00106932e1e3d6412 \
-  --query 'NatGateways[*].[NatGatewayId,State]' \
-  --output table
+Cause: the key pair name does not exist in the selected region or does not match the configured name.
+
+Check:
+
+```bash
+aws ec2 describe-key-pairs --region ap-south-1 --output table
 ```
 
-Wait until the NAT Gateway is deleted. Also check the Elastic IP allocation and release it if it remains allocated and is no longer needed.
+Update `key_name` in `envs/dev.tfvars`.
 
-Keep your project files and GitHub repository. You can deploy the infrastructure again later with Terraform.
+### SSH connection timeout
 
-# **18. What I need you to run now**
+Check:
 
-The above is the complete project lifecycle. However, I don't want to give you replacement Terraform files without checking the exact resource addresses in your existing state. That would be careless, especially when your VPC and NAT Gateway already exist.
+- Your current public IP matches `admin_cidr`.
+- The public EC2 has a public IPv4 address.
+- The public subnet route table has `0.0.0.0/0` pointing to the IGW.
+- The instance is running.
+- TCP/22 is allowed by the public security group.
 
-Let's start the actual audit at the beginning, using your current machine.
+If your ISP changes your public IP, update `admin_cidr` and apply again.
 
-Run these commands in order and share the output:
+### Private EC2 cannot access the internet
 
-**Audit commands — execute in&#x20;**`~/vpc-terraform`
+Check:
 
-```
-cd ~/vpc-terraform
-```
+- NAT Gateway state is `Available`.
+- NAT Gateway is in the public subnet.
+- The public route table has a default route to the IGW.
+- The private route table has a default route to the NAT Gateway.
+- The private subnet is associated with the private route table.
+- Private security group allows outbound traffic.
+- VPC DNS support is enabled.
 
-```
-terraform state list
-```
+### Apache page is not loading
 
-```
-terraform output
-```
+Connect to the public EC2 and run:
 
-```
-cat versions.tf
-```
-
-```
-cat providers.tf
-```
-
-```
-cat variables.tf
-```
-
-```
-cat envs/dev.tfvars
+```bash
+sudo cloud-init status --long
+sudo systemctl status httpd
+sudo journalctl -u httpd --no-pager -n 50
+sudo cat /var/log/cloud-init-output.log
 ```
 
-```
-cat outputs.tf
+### Terraform says the configuration is invalid
+
+Run:
+
+```bash
+terraform fmt -recursive
+terraform validate
 ```
 
-```
-cat main.tf
-```
+Read the first reported error and correct that issue before running `terraform plan` again.
 
-&#x20;Copy all audit commands
+## Production improvements
 
-**Security:** Before sharing the output, redact any credentials, access keys, private keys, passwords, or sensitive values. Do not share any `.pem` file or Terraform state contents.
+This is a useful single-AZ learning project, but it is not a complete production architecture. Consider these upgrades before using a similar design for a real workload:
+
+- Public and private subnets across at least two Availability Zones.
+- NAT Gateway per Availability Zone for higher availability.
+- Systems Manager Session Manager instead of public SSH bastion access.
+- Application Load Balancer for frontend traffic.
+- RDS in isolated private database subnets.
+- More restrictive egress security-group rules.
+- CloudWatch monitoring, logging and alarms.
+- S3 remote Terraform state with a supported state-locking mechanism.
+- Encryption, backups, IAM least privilege and disaster recovery.
+
+## Author
+
+**Sahil — DevOps & Cloud Learner | Terraform | AWS | Docker | Kubernetes**
+
+Always Building. Always Automating.
